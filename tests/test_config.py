@@ -6,7 +6,7 @@ from unittest import mock
 
 import pytest
 
-from devknowledge.config import Config, LLMConfig, load_config, validate_api_key
+from devknowledge.config import Config, LLMConfig, ProviderConfig, load_config, validate_api_key
 
 
 class TestLLMConfig:
@@ -52,6 +52,88 @@ class TestLLMConfig:
         with mock.patch.dict(os.environ, {}, clear=True):
             llm = LLMConfig()
             assert llm.resolved_api_keys == []
+
+
+class TestResolvedClients:
+    def test_top_level_only(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            llm = LLMConfig(
+                api_keys=["sk-a", "sk-b"],
+                base_url="https://api.openai.com/v1",
+                model="gpt-4o",
+            )
+            clients = llm.resolved_clients
+            assert len(clients) == 2
+            assert all(c.base_url == "https://api.openai.com/v1" for c in clients)
+            assert all(c.model == "gpt-4o" for c in clients)
+
+    def test_providers_only(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            llm = LLMConfig(
+                api_key_env="NONEXISTENT",
+                providers=[
+                    ProviderConfig(
+                        name="zhipu",
+                        base_url="https://open.bigmodel.cn/api/paas/v4",
+                        model="glm-4",
+                        api_keys=["zhipu-key1"],
+                    ),
+                    ProviderConfig(
+                        name="deepseek",
+                        base_url="https://api.deepseek.com",
+                        model="deepseek-chat",
+                        api_keys=["ds-key1", "ds-key2"],
+                    ),
+                ],
+            )
+            clients = llm.resolved_clients
+            assert len(clients) == 3
+            assert clients[0].base_url == "https://open.bigmodel.cn/api/paas/v4"
+            assert clients[0].model == "glm-4"
+            assert clients[1].base_url == "https://api.deepseek.com"
+            assert clients[1].model == "deepseek-chat"
+            assert clients[2].base_url == "https://api.deepseek.com"
+            assert clients[2].model == "deepseek-chat"
+
+    def test_mixed_top_level_and_providers(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            llm = LLMConfig(
+                api_keys=["sk-top"],
+                base_url="https://api.openai.com/v1",
+                model="gpt-4o-mini",
+                providers=[
+                    ProviderConfig(
+                        name="zhipu",
+                        base_url="https://open.bigmodel.cn/api/paas/v4",
+                        model="glm-4",
+                        api_keys=["zhipu-key1"],
+                    ),
+                ],
+            )
+            clients = llm.resolved_clients
+            assert len(clients) == 2
+            assert clients[0].model == "gpt-4o-mini"
+            assert clients[0].base_url == "https://api.openai.com/v1"
+            assert clients[1].model == "glm-4"
+            assert clients[1].base_url == "https://open.bigmodel.cn/api/paas/v4"
+
+    def test_provider_with_env_keys(self):
+        with mock.patch.dict(os.environ, {"ZHIPU_KEY": "zhipu-env-key"}, clear=True):
+            llm = LLMConfig(
+                api_key_env="NONEXISTENT",
+                providers=[
+                    ProviderConfig(
+                        name="zhipu",
+                        base_url="https://open.bigmodel.cn/api/paas/v4",
+                        model="glm-4",
+                        api_key_env="ZHIPU_KEY",
+                    ),
+                ],
+            )
+            clients = llm.resolved_clients
+            assert len(clients) == 1
+            assert clients[0].api_key == "zhipu-env-key"
+            assert clients[0].model == "glm-4"
 
 
 class TestValidateApiKey:

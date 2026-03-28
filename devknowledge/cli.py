@@ -46,8 +46,12 @@ def _load_config() -> Config:
 
 
 def _get_extractor(config: Config) -> Extractor:
-    api_keys = validate_api_key(config)
-    return Extractor(api_keys=api_keys, model=config.llm.model, base_url=config.llm.base_url)
+    validate_api_key(config)
+    return Extractor(
+        client_entries=config.llm.resolved_clients,
+        temperature=config.llm.temperature,
+        max_retries=config.llm.max_retries,
+    )
 
 
 @app.command()
@@ -78,31 +82,32 @@ def scan(
 
     typer.echo(f"Found {len(files)} conversation(s).")
 
-    results = process_files_batch(files, config, extractor, storage, force=retry, max_workers=workers)
+    total = len(files)
+    counters = {"success": 0, "unchanged": 0, "skipped": 0, "failed": 0, "done": 0}
 
-    success = 0
-    skipped = 0
-    failed = 0
-    unchanged = 0
-
-    for i, (fpath, result) in enumerate(zip(files, results), 1):
+    def _on_complete(idx: int, fpath: str, result: dict) -> None:
+        counters["done"] += 1
+        n = counters["done"]
         status = result["status"]
         items = result.get("items", 0)
+        name = Path(fpath).name
 
         if status == "success":
-            success += 1
-            typer.echo(f"  [{i}/{len(files)}] {Path(fpath).name} OK ({items} items)")
+            counters["success"] += 1
+            typer.echo(f"  [{n}/{total}] {name} OK ({items} items)")
         elif status == "unchanged":
-            unchanged += 1
-            typer.echo(f"  [{i}/{len(files)}] {Path(fpath).name} unchanged")
+            counters["unchanged"] += 1
+            typer.echo(f"  [{n}/{total}] {name} unchanged")
         elif status == "skipped":
-            skipped += 1
-            typer.echo(f"  [{i}/{len(files)}] {Path(fpath).name} skipped ({result.get('error', '')})")
+            counters["skipped"] += 1
+            typer.echo(f"  [{n}/{total}] {name} skipped ({result.get('error', '')})")
         elif status == "failed":
-            failed += 1
-            typer.echo(f"  [{i}/{len(files)}] {Path(fpath).name} FAILED ({result.get('error', '')})")
+            counters["failed"] += 1
+            typer.echo(f"  [{n}/{total}] {name} FAILED ({result.get('error', '')})")
 
-    typer.echo(f"\nDone: {success} processed, {unchanged} unchanged, {skipped} skipped, {failed} failed.")
+    process_files_batch(files, config, extractor, storage, force=retry, max_workers=workers, on_complete=_on_complete)
+
+    typer.echo(f"\nDone: {counters['success']} processed, {counters['unchanged']} unchanged, {counters['skipped']} skipped, {counters['failed']} failed.")
 
     storage.close()
 

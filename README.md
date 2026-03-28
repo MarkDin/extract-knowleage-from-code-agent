@@ -159,7 +159,7 @@ dk init --notify
 # 安装开发依赖
 pip install -e ".[dev]"
 
-# 运行全部测试 (66 个)
+# 运行全部测试 (97 个)
 python -m pytest
 
 # 运行带覆盖率
@@ -222,6 +222,7 @@ python -m devknowledge scan --verbose
 - 两者**不共享**同一个 LLM 调用
 - 使用 `response_format: {"type": "json_object"}`
 - 失败时指数退避重试 2 次
+- **多供应商支持**：可配置多个 provider，每个有独立的 `base_url`、`model`、`api_keys`，所有 client 按 round-robin 轮询调用
 
 ## 配置文件
 
@@ -234,6 +235,19 @@ llm:
   api_key_env: OPENAI_API_KEY    # 从此环境变量读取 API key
   base_url: null                  # 可选，用于 OpenAI 兼容 API
   temperature: 0.3
+
+  # 多供应商配置 (可选)：每个 provider 有独立的 base_url、model、api_keys
+  providers:
+    - name: zhipu
+      base_url: https://open.bigmodel.cn/api/paas/v4
+      model: glm-4-flash
+      api_keys:
+        - your-zhipu-key
+    - name: deepseek
+      base_url: https://api.deepseek.com
+      model: deepseek-chat
+      api_key_env: DEEPSEEK_API_KEY
+
 sources:
   - name: claude-code
     paths:
@@ -248,7 +262,13 @@ digest:
   format: markdown
 ```
 
-**首次运行**：`dk scan` 会自动创建 `~/.dk/` 目录、初始化数据库、写入默认配置。如果 `api_key_env` 指定的环境变量未设置，会提示并退出。
+**配置说明**：
+- 顶层 `llm` 字段（`model`/`base_url`/`api_keys`）作为默认供应商
+- `providers` 列表中的每个条目是一个独立的供应商，拥有自己的 `base_url`、`model` 和 `api_keys`/`api_key_env`
+- 所有供应商的 client 合并后按 round-robin 轮询，遇到 429 限流自动切换到下一个 client
+- 可以只配顶层不配 `providers`（单供应商），也可以只配 `providers` 不配顶层
+
+**首次运行**：`dk scan` 会自动创建 `~/.dk/` 目录、初始化数据库、写入默认配置。如果没有任何可用的 API key，会提示并退出。
 
 ## 依赖
 
@@ -261,7 +281,7 @@ digest:
 
 ## 注意事项
 
-1. **环境变量**：运行前必须设置 `OPENAI_API_KEY`（或 config.yaml 中 `api_key_env` 指定的变量名）
+1. **API Key**：运行前需要配置 API key（顶层 `api_keys`/`api_key_env`，或 `providers` 中的对应字段，至少有一个可用）
 2. **数据源路径**：默认扫描 Claude Code (`~/.claude/projects/*/`) 和 Codex (`~/.codex/sessions/*/*/*/`) 下的 JSONL 文件。Claude Code 不处理 `subagents/`，Codex 只处理 `rollout-*.jsonl`
 3. **默认时间窗口**：`dk scan` 不带 `--since` 时默认只处理最近 7 天（按文件 mtime）
 4. **存储位置**：所有数据在 `~/.dk/`，数据库文件为 `~/.dk/knowledge.db`

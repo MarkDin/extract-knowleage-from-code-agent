@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -46,6 +47,32 @@ EVAL_DIR = DK_DIR / "eval"
 
 
 @dataclass
+class ProviderConfig:
+    """A single LLM provider with its own base_url, model, and keys."""
+    name: str = ""
+    base_url: str | None = None
+    model: str = "gpt-4o-mini"
+    api_key_env: str | list[str] = ""
+    api_keys: list[str] = field(default_factory=list)
+
+    @property
+    def resolved_api_keys(self) -> list[str]:
+        keys = list(self.api_keys)
+        if self.api_key_env:
+            env_names = [self.api_key_env] if isinstance(self.api_key_env, str) else self.api_key_env
+            keys.extend(v for name in env_names if (v := os.environ.get(name)))
+        return keys
+
+
+@dataclass
+class ClientEntry:
+    """Resolved entry for a single LLM client."""
+    api_key: str
+    base_url: str | None
+    model: str
+
+
+@dataclass
 class LLMConfig:
     provider: str = "openai"
     model: str = "gpt-4o-mini"
@@ -54,6 +81,7 @@ class LLMConfig:
     base_url: str | None = None
     temperature: float = 0.3
     max_retries: int = 2
+    providers: list[ProviderConfig] = field(default_factory=list)
 
     @property
     def resolved_api_keys(self) -> list[str]:
@@ -62,6 +90,26 @@ class LLMConfig:
         env_names = [self.api_key_env] if isinstance(self.api_key_env, str) else self.api_key_env
         keys.extend(v for name in env_names if (v := os.environ.get(name)))
         return keys
+
+    @property
+    def resolved_clients(self) -> list[ClientEntry]:
+        """Resolve all providers into a flat list of ClientEntry.
+
+        Top-level llm fields are treated as the default provider.
+        If providers list is configured, each provider contributes its own entries.
+        """
+        entries: list[ClientEntry] = []
+
+        # Top-level keys as default provider
+        for key in self.resolved_api_keys:
+            entries.append(ClientEntry(api_key=key, base_url=self.base_url, model=self.model))
+
+        # Additional providers
+        for p in self.providers:
+            for key in p.resolved_api_keys:
+                entries.append(ClientEntry(api_key=key, base_url=p.base_url, model=p.model))
+
+        return entries
 
 
 @dataclass
@@ -84,6 +132,15 @@ class Config:
     digest: DigestConfig = field(default_factory=DigestConfig)
 
 
+def _ensure_list(value: Any) -> list[str]:
+    """Ensure a value is a list of strings (handles YAML scalar → list)."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return value
+    return []
+
+
 def load_config() -> Config:
     """Load config from ~/.dk/config.yaml, creating defaults if needed."""
     _ensure_dk_dir()
@@ -95,13 +152,27 @@ def load_config() -> Config:
         raw = yaml.safe_load(f) or {}
 
     llm_raw = raw.get("llm", {})
+
+    providers: list[ProviderConfig] = []
+    for p in llm_raw.get("providers", []):
+        if not isinstance(p, dict):
+            continue
+        providers.append(ProviderConfig(
+            name=p.get("name", ""),
+            base_url=p.get("base_url"),
+            model=p.get("model", "gpt-4o-mini"),
+            api_key_env=p.get("api_key_env", ""),
+            api_keys=_ensure_list(p.get("api_keys", [])),
+        ))
+
     llm = LLMConfig(
         provider=llm_raw.get("provider", "openai"),
         model=llm_raw.get("model", "gpt-4o-mini"),
         api_key_env=llm_raw.get("api_key_env", "OPENAI_API_KEY"),
-        api_keys=llm_raw.get("api_keys", []),
+        api_keys=_ensure_list(llm_raw.get("api_keys", [])),
         base_url=llm_raw.get("base_url"),
         temperature=llm_raw.get("temperature", 0.3),
+        providers=providers,
     )
 
     sources = []
@@ -123,13 +194,14 @@ def load_config() -> Config:
 
 def validate_api_key(config: Config) -> list[str]:
     """Validate API key is set. Returns list of keys or raises SystemExit."""
-    keys = config.llm.resolved_api_keys
-    if not keys:
+    clients = config.llm.resolved_clients
+    if not clients:
         print("Error: no API key found. Use one of:")
         print("  api_keys: [sk-...] in ~/.dk/config.yaml")
         print("  or set OPENAI_API_KEY environment variable")
+        print("  or configure providers list with per-provider api_keys")
         raise SystemExit(1)
-    return keys
+    return [c.api_key for c in clients]
 
 
 def _ensure_dk_dir() -> None:

@@ -17,6 +17,7 @@ from typing import Any
 from openai import OpenAI
 from pydantic import BaseModel, Field
 
+from .config import ClientEntry
 from .parser.base import ParsedConversation
 
 logger = logging.getLogger(__name__)
@@ -130,41 +131,75 @@ def normalize_items_raw(parsed: Any) -> list[dict[str, Any]] | None:
     return normalized
 
 
+class _PoolEntry:
+    """A single client with its associated model."""
+    __slots__ = ("client", "model")
+
+    def __init__(self, client: OpenAI, model: str):
+        self.client = client
+        self.model = model
+
+
 class KeyPool:
     """Round-robin pool of OpenAI clients with 429 rotation."""
 
-    def __init__(self, api_keys: list[str], base_url: str | None = None):
-        self.clients = [
-            OpenAI(api_key=k, base_url=base_url) for k in api_keys
-        ]
+    def __init__(self, entries: list[_PoolEntry]):
+        self.entries = entries
         self._index = 0
         self._lock = threading.Lock()
 
-    def next(self) -> OpenAI:
+    @classmethod
+    def from_keys(cls, api_keys: list[str], base_url: str | None = None, model: str = "gpt-4o-mini") -> KeyPool:
+        """Create pool from a flat list of keys sharing same base_url/model."""
+        entries = [
+            _PoolEntry(OpenAI(api_key=k, base_url=base_url), model)
+            for k in api_keys
+        ]
+        return cls(entries)
+
+    @classmethod
+    def from_clients(cls, client_entries: list[ClientEntry]) -> KeyPool:
+        """Create pool from resolved ClientEntry list (multi-provider)."""
+        entries = [
+            _PoolEntry(OpenAI(api_key=c.api_key, base_url=c.base_url), c.model)
+            for c in client_entries
+        ]
+        return cls(entries)
+
+    def next(self) -> _PoolEntry:
         with self._lock:
-            client = self.clients[self._index]
-            self._index = (self._index + 1) % len(self.clients)
-            return client
+            entry = self.entries[self._index]
+            self._index = (self._index + 1) % len(self.entries)
+            return entry
 
     def __len__(self) -> int:
-        return len(self.clients)
+        return len(self.entries)
 
 
 class Extractor:
-    """LLM-based knowledge extractor with multi-key support."""
+    """LLM-based knowledge extractor with multi-provider support."""
 
-    def __init__(self, api_keys: list[str] | str, model: str = "gpt-4o-mini", base_url: str | None = None, temperature: float = 0.3, max_retries: int = 2):
-        if isinstance(api_keys, str):
-            api_keys = [api_keys]
-        self.pool = KeyPool(api_keys, base_url=base_url)
-        self.model = model
-        self.base_url = base_url
+    def __init__(
+        self,
+        api_keys: list[str] | str | None = None,
+        model: str = "gpt-4o-mini",
+        base_url: str | None = None,
+        temperature: float = 0.3,
+        max_retries: int = 2,
+        client_entries: list[ClientEntry] | None = None,
+    ):
+        if client_entries:
+            self.pool = KeyPool.from_clients(client_entries)
+        else:
+            if isinstance(api_keys, str):
+                api_keys = [api_keys]
+            self.pool = KeyPool.from_keys(api_keys or [], base_url=base_url, model=model)
+        self.model = model  # fallback model
         self.temperature = temperature
         self.max_retries = max_retries
 
-    @property
-    def client(self) -> OpenAI:
-        """Get next client from pool (round-robin)."""
+    def _next_entry(self) -> _PoolEntry:
+        """Get next pool entry (client + model) via round-robin."""
         return self.pool.next()
 
     def extract_knowledge(self, conversation_text: str) -> list[KnowledgeItem]:
@@ -193,8 +228,9 @@ class Extractor:
             + "\nitems 必须是数组，不要输出 markdown 代码块。"
         )
 
-        response = self.client.chat.completions.create(
-            model=self.model,
+        entry = self._next_entry()
+        response = entry.client.chat.completions.create(
+            model=entry.model,
             temperature=self.temperature,
             response_format={"type": "json_object"},
             messages=[
@@ -231,8 +267,9 @@ class Extractor:
 
     def _summary_call(self, text: str) -> str:
         """Single summary call."""
-        response = self.client.chat.completions.create(
-            model=self.model,
+        entry = self._next_entry()
+        response = entry.client.chat.completions.create(
+            model=entry.model,
             temperature=self.temperature,
             messages=[
                 {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
@@ -243,20 +280,28 @@ class Extractor:
         return response.choices[0].message.content or ""
 
     def _call_with_retry(self, fn: Any) -> Any:
-        """Call fn with exponential backoff retry. Rotates key on 429."""
+        """Call fn with exponential backoff retry. Rotates provider on 429/5xx."""
         last_error = None
         for attempt in range(self.max_retries + 1):
             try:
                 return fn()
             except Exception as e:
                 last_error = e
-                is_rate_limit = "429" in str(e) or "rate" in str(e).lower()
+                err_str = str(e).lower()
+                should_rotate = (
+                    "429" in str(e)
+                    or "rate" in err_str
+                    or "500" in str(e)
+                    or "502" in str(e)
+                    or "503" in str(e)
+                    or "internal server error" in err_str
+                )
                 if attempt < self.max_retries:
-                    wait = 2 ** attempt
-                    if is_rate_limit and len(self.pool) > 1:
-                        logger.warning("Rate limited, rotating key (attempt %d/%d)",
-                                       attempt + 1, self.max_retries + 1)
+                    if should_rotate and len(self.pool) > 1:
+                        logger.warning("Provider error, rotating to next (attempt %d/%d): %s",
+                                       attempt + 1, self.max_retries + 1, type(e).__name__)
                     else:
+                        wait = 2 ** attempt
                         logger.warning("LLM call failed (attempt %d/%d): %s. Retrying in %ds...",
                                        attempt + 1, self.max_retries + 1, e, wait)
                         time.sleep(wait)

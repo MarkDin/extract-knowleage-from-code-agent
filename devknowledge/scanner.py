@@ -12,6 +12,7 @@ import glob as globmod
 import hashlib
 import logging
 import os
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -262,6 +263,7 @@ def process_files_batch(
     storage: Storage,
     force: bool = False,
     max_workers: int = 4,
+    on_complete: Callable[[int, str, dict], None] | None = None,
 ) -> list[dict]:
     """Process multiple files concurrently using ThreadPoolExecutor.
 
@@ -272,6 +274,7 @@ def process_files_batch(
         storage: Thread-safe Storage instance.
         force: Force re-processing.
         max_workers: Max concurrent workers.
+        on_complete: Optional callback(index, file_path, result) called as each file finishes.
 
     Returns:
         List of result dicts in the same order as files.
@@ -279,7 +282,13 @@ def process_files_batch(
     workers = min(len(files), max_workers)
     if workers <= 1:
         # Single file — no thread overhead
-        return [process_file(f, config, extractor, storage, force=force) for f in files]
+        results = []
+        for i, f in enumerate(files):
+            result = process_file(f, config, extractor, storage, force=force)
+            if on_complete:
+                on_complete(i, f, result)
+            results.append(result)
+        return results
 
     results: dict[int, dict] = {}
 
@@ -291,6 +300,8 @@ def process_files_batch(
         for future in as_completed(futures):
             idx, result = future.result()
             results[idx] = result
+            if on_complete:
+                on_complete(idx, files[idx], result)
 
     return [results[i] for i in range(len(files))]
 
