@@ -50,15 +50,18 @@ class LLMConfig:
     provider: str = "openai"
     model: str = "gpt-4o-mini"
     api_key_env: str | list[str] = "OPENAI_API_KEY"
+    api_keys: list[str] = field(default_factory=list)  # Direct key values, no env vars needed
     base_url: str | None = None
     temperature: float = 0.3
     max_retries: int = 2
 
     @property
-    def api_keys(self) -> list[str]:
-        """Read all API keys from environment variables named in config."""
+    def resolved_api_keys(self) -> list[str]:
+        """Merge direct api_keys + keys from environment variables."""
+        keys = list(self.api_keys)
         env_names = [self.api_key_env] if isinstance(self.api_key_env, str) else self.api_key_env
-        return [v for name in env_names if (v := os.environ.get(name))]
+        keys.extend(v for name in env_names if (v := os.environ.get(name)))
+        return keys
 
 
 @dataclass
@@ -96,6 +99,7 @@ def load_config() -> Config:
         provider=llm_raw.get("provider", "openai"),
         model=llm_raw.get("model", "gpt-4o-mini"),
         api_key_env=llm_raw.get("api_key_env", "OPENAI_API_KEY"),
+        api_keys=llm_raw.get("api_keys", []),
         base_url=llm_raw.get("base_url"),
         temperature=llm_raw.get("temperature", 0.3),
     )
@@ -119,15 +123,11 @@ def load_config() -> Config:
 
 def validate_api_key(config: Config) -> list[str]:
     """Validate API key is set. Returns list of keys or raises SystemExit."""
-    keys = config.llm.api_keys
+    keys = config.llm.resolved_api_keys
     if not keys:
-        env_names = config.llm.api_key_env
-        if isinstance(env_names, list):
-            names_str = ", ".join(env_names)
-        else:
-            names_str = env_names
-        print(f"Error: no API key found. Set one of: {names_str}")
-        print(f"  export {names_str.split(',')[0].strip()}=sk-...")
+        print("Error: no API key found. Use one of:")
+        print("  api_keys: [sk-...] in ~/.dk/config.yaml")
+        print("  or set OPENAI_API_KEY environment variable")
         raise SystemExit(1)
     return keys
 

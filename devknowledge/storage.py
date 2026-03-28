@@ -113,7 +113,7 @@ def compute_file_hash(content: bytes) -> str:
 def init_db(db_path: Path | None = None) -> sqlite3.Connection:
     """Initialize database and return connection."""
     path = db_path or DB_PATH
-    conn = sqlite3.connect(str(path))
+    conn = sqlite3.connect(str(path), check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(SCHEMA_V1)
@@ -152,6 +152,9 @@ class Storage:
 
     def search_knowledge(self, **kwargs) -> list[dict]:
         return search_knowledge(self.conn, **kwargs)
+
+    def get_knowledge_since(self, since: str) -> list[dict]:
+        return get_knowledge_since(self.conn, since)
 
     def get_knowledge_by_date(self, date: str) -> list[dict]:
         return get_knowledge_by_date(self.conn, date)
@@ -335,6 +338,34 @@ def get_knowledge_by_date(
         ORDER BY ki.type, ki.created_at
         """,
         (date,),
+    ).fetchall()
+
+    return [
+        {
+            "type": r[0],
+            "content": r[1],
+            "context": r[2],
+            "tags": json.loads(r[3]) if r[3] else [],
+            "source_location": json.loads(r[4]) if r[4] else {},
+        }
+        for r in rows
+    ]
+
+
+def get_knowledge_since(
+    conn: sqlite3.Connection,
+    since: str,
+) -> list[dict]:
+    """Get all knowledge items processed since a date (inclusive)."""
+    rows = conn.execute(
+        """
+        SELECT ki.type, ki.content, ki.context, ki.tags, ki.source_location
+        FROM knowledge_items ki
+        JOIN conversations c ON c.id = ki.conversation_id
+        WHERE DATE(c.processed_at) >= ?
+        ORDER BY DATE(c.processed_at) DESC, ki.type, ki.created_at
+        """,
+        (since,),
     ).fetchall()
 
     return [

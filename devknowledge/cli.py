@@ -15,11 +15,12 @@ from .config import Config, validate_api_key, load_config
 from .digest import generate_digest
 from .eval import run_eval
 from .extractor import Extractor
-from .scanner import process_files_batch, scan_sources
+from .scanner import _parse_since, process_files_batch, scan_sources
 from .shell import init_notify, init_shell, uninstall_shell
 from .storage import (
     Storage,
     get_knowledge_by_date,
+    get_knowledge_since,
     get_status,
     init_db,
     search_knowledge,
@@ -161,21 +162,29 @@ def search(
 @app.command()
 def digest(
     target_date: str | None = typer.Option(None, "--date", "-d", help="Date (YYYY-MM-DD). Default: today"),
+    since: str | None = typer.Option(None, "--since", "-s", help="Include items since date (7d, 2w, or YYYY-MM-DD)"),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Generate daily knowledge digest."""
     _setup_logging(verbose)
     conn = init_db()
 
-    d = target_date or str(date.today())
-    items = get_knowledge_by_date(conn, d)
+    if since:
+        cutoff = _parse_since(since)
+        since_date = cutoff.strftime("%Y-%m-%d")
+        items = get_knowledge_since(conn, since_date)
+        label = f"since {since_date}"
+    else:
+        d = target_date or str(date.today())
+        items = get_knowledge_by_date(conn, d)
+        label = d
 
     if not items:
-        typer.echo(f"No knowledge items for {d}.")
+        typer.echo(f"No knowledge items for {label}.")
         conn.close()
         raise typer.Exit()
 
-    path = generate_digest(items, target_date=d)
+    path = generate_digest(items, target_date=label)
     typer.echo(f"Digest written to {path}")
 
     conn.close()
