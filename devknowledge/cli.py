@@ -15,9 +15,10 @@ from .config import Config, validate_api_key, load_config
 from .digest import generate_digest
 from .eval import run_eval
 from .extractor import Extractor
-from .scanner import process_file, scan_sources
+from .scanner import process_files_batch, scan_sources
 from .shell import init_notify, init_shell, uninstall_shell
 from .storage import (
+    Storage,
     get_knowledge_by_date,
     get_status,
     init_db,
@@ -44,27 +45,26 @@ def _load_config() -> Config:
 
 
 def _get_extractor(config: Config) -> Extractor:
-    api_key = validate_api_key(config)
-    return Extractor(api_key=api_key, model=config.llm.model, base_url=config.llm.base_url)
+    api_keys = validate_api_key(config)
+    return Extractor(api_keys=api_keys, model=config.llm.model, base_url=config.llm.base_url)
 
 
 @app.command()
 def scan(
     since: str | None = typer.Option(None, "--since", help="Time filter: 7d, 2w, or YYYY-MM-DD"),
     retry: bool = typer.Option(False, "--retry", help="Retry previously failed files only"),
+    workers: int = typer.Option(4, "--workers", "-w", help="Max concurrent workers"),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
-    """Scan Claude Code conversations and extract knowledge."""
+    """Scan AI coding conversations and extract knowledge."""
     _setup_logging(verbose)
     config = _load_config()
     extractor = _get_extractor(config)
 
-    conn = init_db()
+    storage = Storage()
 
     if retry:
-        # Only retry previously failed conversations
-        from .storage import get_failed_conversations
-        failed_convs = get_failed_conversations(conn)
+        failed_convs = storage.get_failed_conversations()
         files = [c["file_path"] for c in failed_convs]
         if not files:
             typer.echo("No failed conversations to retry.")
@@ -77,33 +77,33 @@ def scan(
 
     typer.echo(f"Found {len(files)} conversation(s).")
 
+    results = process_files_batch(files, config, extractor, storage, force=retry, max_workers=workers)
+
     success = 0
     skipped = 0
     failed = 0
     unchanged = 0
 
-    for i, fpath in enumerate(files, 1):
-        typer.echo(f"  [{i}/{len(files)}] {Path(fpath).name}...", nl=False)
-        result = process_file(fpath, config, extractor, conn, force=retry)
+    for i, (fpath, result) in enumerate(zip(files, results), 1):
         status = result["status"]
         items = result.get("items", 0)
 
         if status == "success":
             success += 1
-            typer.echo(f" OK ({items} items)")
+            typer.echo(f"  [{i}/{len(files)}] {Path(fpath).name} OK ({items} items)")
         elif status == "unchanged":
             unchanged += 1
-            typer.echo(" unchanged")
+            typer.echo(f"  [{i}/{len(files)}] {Path(fpath).name} unchanged")
         elif status == "skipped":
             skipped += 1
-            typer.echo(f" skipped ({result.get('error', '')})")
+            typer.echo(f"  [{i}/{len(files)}] {Path(fpath).name} skipped ({result.get('error', '')})")
         elif status == "failed":
             failed += 1
-            typer.echo(f" FAILED ({result.get('error', '')})")
+            typer.echo(f"  [{i}/{len(files)}] {Path(fpath).name} FAILED ({result.get('error', '')})")
 
     typer.echo(f"\nDone: {success} processed, {unchanged} unchanged, {skipped} skipped, {failed} failed.")
 
-    conn.close()
+    storage.close()
 
 
 @app.command()

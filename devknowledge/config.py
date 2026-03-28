@@ -25,6 +25,11 @@ DEFAULT_CONFIG = {
             "paths": ["~/.claude/projects/*/"],
             "enabled": True,
         },
+        {
+            "name": "codex",
+            "paths": ["~/.codex/sessions/*/*/*/"],
+            "enabled": True,
+        },
     ],
     "digest": {
         "output_dir": "~/.dk/digests",
@@ -44,15 +49,16 @@ EVAL_DIR = DK_DIR / "eval"
 class LLMConfig:
     provider: str = "openai"
     model: str = "gpt-4o-mini"
-    api_key_env: str = "OPENAI_API_KEY"
+    api_key_env: str | list[str] = "OPENAI_API_KEY"
     base_url: str | None = None
     temperature: float = 0.3
     max_retries: int = 2
 
     @property
-    def api_key(self) -> str | None:
-        """Read API key from the environment variable named in config."""
-        return os.environ.get(self.api_key_env)
+    def api_keys(self) -> list[str]:
+        """Read all API keys from environment variables named in config."""
+        env_names = [self.api_key_env] if isinstance(self.api_key_env, str) else self.api_key_env
+        return [v for name in env_names if (v := os.environ.get(name))]
 
 
 @dataclass
@@ -111,15 +117,19 @@ def load_config() -> Config:
     return Config(llm=llm, sources=sources, digest=digest)
 
 
-def validate_api_key(config: Config) -> str:
-    """Validate API key is set. Returns the key or raises SystemExit."""
-    key = config.llm.api_key
-    if not key:
-        env_name = config.llm.api_key_env
-        print(f"Error: {env_name} environment variable not set.")
-        print(f"  export {env_name}=sk-...")
+def validate_api_key(config: Config) -> list[str]:
+    """Validate API key is set. Returns list of keys or raises SystemExit."""
+    keys = config.llm.api_keys
+    if not keys:
+        env_names = config.llm.api_key_env
+        if isinstance(env_names, list):
+            names_str = ", ".join(env_names)
+        else:
+            names_str = env_names
+        print(f"Error: no API key found. Set one of: {names_str}")
+        print(f"  export {names_str.split(',')[0].strip()}=sk-...")
         raise SystemExit(1)
-    return key
+    return keys
 
 
 def _ensure_dk_dir() -> None:

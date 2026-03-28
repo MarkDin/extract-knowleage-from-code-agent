@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from typing import Any
 
@@ -129,15 +130,42 @@ def normalize_items_raw(parsed: Any) -> list[dict[str, Any]] | None:
     return normalized
 
 
-class Extractor:
-    """LLM-based knowledge extractor."""
+class KeyPool:
+    """Round-robin pool of OpenAI clients with 429 rotation."""
 
-    def __init__(self, api_key: str, model: str = "gpt-4o-mini", base_url: str | None = None, temperature: float = 0.3, max_retries: int = 2):
-        self.client = OpenAI(api_key=api_key, base_url=base_url) if base_url else OpenAI(api_key=api_key)
+    def __init__(self, api_keys: list[str], base_url: str | None = None):
+        self.clients = [
+            OpenAI(api_key=k, base_url=base_url) for k in api_keys
+        ]
+        self._index = 0
+        self._lock = threading.Lock()
+
+    def next(self) -> OpenAI:
+        with self._lock:
+            client = self.clients[self._index]
+            self._index = (self._index + 1) % len(self.clients)
+            return client
+
+    def __len__(self) -> int:
+        return len(self.clients)
+
+
+class Extractor:
+    """LLM-based knowledge extractor with multi-key support."""
+
+    def __init__(self, api_keys: list[str] | str, model: str = "gpt-4o-mini", base_url: str | None = None, temperature: float = 0.3, max_retries: int = 2):
+        if isinstance(api_keys, str):
+            api_keys = [api_keys]
+        self.pool = KeyPool(api_keys, base_url=base_url)
         self.model = model
         self.base_url = base_url
         self.temperature = temperature
         self.max_retries = max_retries
+
+    @property
+    def client(self) -> OpenAI:
+        """Get next client from pool (round-robin)."""
+        return self.pool.next()
 
     def extract_knowledge(self, conversation_text: str) -> list[KnowledgeItem]:
         """Extract knowledge from conversation text (may be a chunk).
@@ -215,18 +243,23 @@ class Extractor:
         return response.choices[0].message.content or ""
 
     def _call_with_retry(self, fn: Any) -> Any:
-        """Call fn with exponential backoff retry."""
+        """Call fn with exponential backoff retry. Rotates key on 429."""
         last_error = None
         for attempt in range(self.max_retries + 1):
             try:
                 return fn()
             except Exception as e:
                 last_error = e
+                is_rate_limit = "429" in str(e) or "rate" in str(e).lower()
                 if attempt < self.max_retries:
                     wait = 2 ** attempt
-                    logger.warning("LLM call failed (attempt %d/%d): %s. Retrying in %ds...",
-                                   attempt + 1, self.max_retries + 1, e, wait)
-                    time.sleep(wait)
+                    if is_rate_limit and len(self.pool) > 1:
+                        logger.warning("Rate limited, rotating key (attempt %d/%d)",
+                                       attempt + 1, self.max_retries + 1)
+                    else:
+                        logger.warning("LLM call failed (attempt %d/%d): %s. Retrying in %ds...",
+                                       attempt + 1, self.max_retries + 1, e, wait)
+                        time.sleep(wait)
                 else:
                     logger.error("LLM call failed after %d attempts: %s", self.max_retries + 1, e)
         raise last_error

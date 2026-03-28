@@ -14,7 +14,8 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from datetime import datetime
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -124,6 +125,47 @@ def init_db(db_path: Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+class Storage:
+    """Thread-safe wrapper around SQLite connection.
+
+    Uses a write lock to serialize mutations. WAL mode allows concurrent reads.
+    """
+
+    def __init__(self, db_path: Path | None = None):
+        self.conn = init_db(db_path)
+        self._write_lock = threading.Lock()
+
+    def upsert_conversation(self, **kwargs) -> str:
+        with self._write_lock:
+            return upsert_conversation(self.conn, **kwargs)
+
+    def delete_knowledge_for_conversation(self, conv_id: str) -> int:
+        with self._write_lock:
+            return delete_knowledge_for_conversation(self.conn, conv_id)
+
+    def insert_knowledge_item(self, **kwargs) -> int | None:
+        with self._write_lock:
+            return insert_knowledge_item(self.conn, **kwargs)
+
+    def get_conversation_by_path(self, file_path: str) -> dict | None:
+        return get_conversation_by_path(self.conn, file_path)
+
+    def search_knowledge(self, **kwargs) -> list[dict]:
+        return search_knowledge(self.conn, **kwargs)
+
+    def get_knowledge_by_date(self, date: str) -> list[dict]:
+        return get_knowledge_by_date(self.conn, date)
+
+    def get_status(self) -> dict:
+        return get_status(self.conn)
+
+    def get_failed_conversations(self) -> list[dict]:
+        return get_failed_conversations(self.conn)
+
+    def close(self) -> None:
+        self.conn.close()
+
+
 def upsert_conversation(
     conn: sqlite3.Connection,
     file_path: str,
@@ -135,7 +177,7 @@ def upsert_conversation(
 ) -> str:
     """Insert or update a conversation record. Returns conversation ID."""
     conv_id = compute_conversation_id(file_path)
-    now = datetime.utcnow().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
 
     conn.execute(
         """INSERT INTO conversations (id, source, file_path, summary, created_at, processed_at, file_hash, status, error_message)
@@ -172,7 +214,7 @@ def insert_knowledge_item(
 ) -> int | None:
     """Insert a single knowledge item. Returns row ID or None if duplicate."""
     content_hash = compute_content_hash(conversation_id, item_type, content)
-    now = datetime.utcnow().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
     tags_json = json.dumps(tags, ensure_ascii=False)
     location_json = json.dumps(source_location, ensure_ascii=False)
 
